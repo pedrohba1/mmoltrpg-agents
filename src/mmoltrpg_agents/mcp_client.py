@@ -20,9 +20,11 @@ from .logging import get_logger
 
 log = get_logger("mcp")
 
-_CONNECT_TIMEOUT = 10.0   # hard cap per connect step (never hang forever)
-_CLOSE_TIMEOUT = 5.0      # hard cap on session teardown
-MAX_RETRIES = 3           # consecutive reconnect attempts before giving up
+_CONNECT_TIMEOUT = 10.0        # hard cap per connect step (never hang forever)
+_CONNECT_TOTAL_TIMEOUT = 30.0  # whole connect() must finish or raise by then
+_CALL_TIMEOUT = 30.0           # hard cap on a single tool call
+_CLOSE_TIMEOUT = 5.0           # hard cap on session teardown
+MAX_RETRIES = 3                # consecutive reconnect attempts before giving up
 
 
 class ReconnectFailed(Exception):
@@ -86,15 +88,19 @@ class MCPClient:
         failure raises after cleaning up, and the caller (supervisor `_connect`
         or `call`'s retry) re-invokes `connect` with backoff.
         """
+        await asyncio.wait_for(self._open(), timeout=_CONNECT_TOTAL_TIMEOUT)
+
+    async def _open(self) -> None:
+        """Open and authenticate one session; single-shot, no reconnect recursion."""
         await self.close()  # clear any half-open state from a prior attempt
-        self._ctx_cm = streamable_http_client(
-            self.endpoint, keep_open_on_network_error=True,
-        )
+        self._ctx_cm = streamable_http_client(self.endpoint)
         read, write = await asyncio.wait_for(
             self._ctx_cm.__aenter__(), timeout=_CONNECT_TIMEOUT,
         )
         self._session_cm = ClientSession(read, write)
-        self._session = await self._session_cm.__aenter__()
+        self._session = await asyncio.wait_for(
+            self._session_cm.__aenter__(), timeout=_CONNECT_TIMEOUT,
+        )
         try:
             await asyncio.wait_for(self._session.initialize(), timeout=_CONNECT_TIMEOUT)
             await asyncio.wait_for(self._discover_tools(), timeout=_CONNECT_TIMEOUT)
@@ -164,7 +170,9 @@ class MCPClient:
             try:
                 if self._session is None:
                     await self.connect()
-                result = await self._session.call_tool(tool, args)
+                result = await asyncio.wait_for(
+                    self._session.call_tool(tool, args), timeout=_CALL_TIMEOUT,
+                )
                 self._backoff = 1.0
                 return extract_result(result)
             except asyncio.CancelledError:
