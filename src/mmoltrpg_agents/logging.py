@@ -11,6 +11,14 @@ from typing import Any
 _CONFIGURED = False
 
 
+_RESERVED = {
+    "name", "msg", "args", "levelname", "levelno", "pathname", "filename",
+    "module", "exc_info", "exc_text", "stack_info", "lineno", "funcName",
+    "created", "msecs", "relativeCreated", "thread", "threadName",
+    "processName", "process", "taskName", "message",
+}
+
+
 class JsonFormatter(logging.Formatter):
     def format(self, record: logging.LogRecord) -> str:
         entry: dict[str, Any] = {
@@ -19,15 +27,12 @@ class JsonFormatter(logging.Formatter):
             "logger": record.name,
             "msg": record.getMessage(),
         }
-        for key in ("agent", "event", "cycle"):
-            val = getattr(record, key, None)
-            if val is not None:
+        # Include every custom field passed via `extra={...}`.
+        for key, val in record.__dict__.items():
+            if key not in _RESERVED and not key.startswith("_"):
                 entry[key] = val
         if record.exc_info:
             entry["exc"] = self.formatException(record.exc_info)
-        # Attach any structured fields passed via `extra`.
-        for key, val in getattr(record, "fields", {}).items():
-            entry[key] = val
         return json.dumps(entry, default=str)
 
 

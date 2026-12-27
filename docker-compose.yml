@@ -4,7 +4,7 @@ services:
     env_file:
       - .env
     environment:
-      MMOLTRPG_DATABASE_URL: /app/data/mmoltrpg.db
+      MMOLTRPG_DATA_DIR: /app/data
     volumes:
       - agent-data:/app/data
     restart: unless-stopped

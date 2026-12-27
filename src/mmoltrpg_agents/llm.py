@@ -46,10 +46,16 @@ class LLMClient:
                 temperature=0.7,
                 **self._kwargs(model),
             )
-        return (resp.choices[0].message.content or "").strip()
+        msg = resp.choices[0].message
+        # Reasoning models (e.g. flint) think into `reasoning_content` and put
+        # the answer in `content`; fall back so a short budget never returns "".
+        content = getattr(msg, "content", None)
+        if not content:
+            content = getattr(msg, "reasoning_content", None)
+        return (content or "").strip()
 
     async def decide(self, model: str, system: str, user: str,
-                     max_tokens: int = 700) -> dict[str, Any]:
+                     max_tokens: int = 4000) -> dict[str, Any]:
         """Ask the LLM for a structured JSON decision; returns a dict.
 
         Falls back to a safe "idle" decision if the model returns invalid JSON,

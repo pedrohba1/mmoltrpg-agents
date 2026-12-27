@@ -11,7 +11,6 @@ from __future__ import annotations
 import asyncio
 import random
 import time
-from typing import Optional
 
 import typer
 from rich.console import Console
@@ -44,7 +43,7 @@ async def _run_until_stopped(sup: Supervisor) -> None:
 
 @app.command()
 def start(
-    agent: Optional[str] = typer.Option(None, "--agent", help="Agent name (repeatable, e.g. --agent ragnar --agent elara)"),
+    agents: list[str] = typer.Option(None, "--agent", help="Agent name (repeatable, e.g. --agent ragnar --agent elara)"),
     all_: bool = typer.Option(False, "--all", help="Run every agent in the agents directory"),
 ) -> None:
     """Run one or more configured agents continuously."""
@@ -52,11 +51,12 @@ def start(
     configs = load_agents(settings.agents_dir)
     if all_:
         selected = configs
-    elif agent:
-        if agent not in configs:
-            console.print(f"[red]Unknown agent '{agent}'. Available: {', '.join(configs)}[/red]")
+    elif agents:
+        unknown = [a for a in agents if a not in configs]
+        if unknown:
+            console.print(f"[red]Unknown agent(s): {', '.join(unknown)}. Available: {', '.join(configs)}[/red]")
             raise typer.Exit(1)
-        selected = {agent: configs[agent]}
+        selected = {a: configs[a] for a in agents}
     else:
         console.print("Pass --agent <name> or --all.")
         raise typer.Exit(1)
@@ -111,14 +111,14 @@ def status() -> None:
     table.add_column("last summary")
 
     async def _read() -> None:
-        mem = MemoryStore(settings.database_url)
-        await mem.open()
         for name, cfg in sorted(configs.items()):
+            mem = MemoryStore(settings.agent_db_path(name))
+            await mem.open()
             memories = await mem.memory_count(name)
             rels = len(await mem.relationships(name))
             summary = (await mem.get_summary(name))[:60]
+            await mem.close()
             table.add_row(name, cfg.char_class, cfg.model, str(memories), str(rels), summary)
-        await mem.close()
 
     asyncio.run(_read())
     console.print(table)

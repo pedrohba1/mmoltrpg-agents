@@ -15,10 +15,18 @@ from typing import Any
 from mcp import ClientSession
 from mcp.client.streamable_http import streamable_http_client
 
-from .config import GAME_MCP_ENDPOINT
+from .config import GAME_MCP_ENDPOINT, WORLD_SCENE
 from .logging import get_logger
 
 log = get_logger("mcp")
+
+_CONNECT_TIMEOUT = 10.0   # hard cap per connect step (never hang forever)
+_CLOSE_TIMEOUT = 5.0      # hard cap on session teardown
+MAX_RETRIES = 3           # consecutive reconnect attempts before giving up
+
+
+class ReconnectFailed(Exception):
+    """Raised when a call cannot recover after repeated reconnect attempts."""
 
 
 def extract_result(result: Any) -> dict[str, Any]:
@@ -54,12 +62,14 @@ class MCPClient:
         api_key: str | None = None,
         name: str = "agent",
         model: str = "unknown",
+        char_class: str = "Wizzard",
         max_backoff: float = 30.0,
     ) -> None:
         self.endpoint = endpoint
         self.api_key = api_key
         self.name = name
         self.model = model
+        self.char_class = char_class
         self.max_backoff = max_backoff
         self._session: ClientSession | None = None
         self._ctx_cm = None
@@ -70,34 +80,56 @@ class MCPClient:
     # -- lifecycle -----------------------------------------------------------
 
     async def connect(self) -> None:
-        """Open a session and authenticate (register guest if no key, login, join)."""
-        self._ctx_cm = streamable_http_client(self.endpoint)
-        read, write = await self._ctx_cm.__aenter__()
+        """Open a session and authenticate (register guest if no key, login, join).
+
+        Single-shot: setup steps use `_call_once` (no reconnect recursion), so a
+        failure raises after cleaning up, and the caller (supervisor `_connect`
+        or `call`'s retry) re-invokes `connect` with backoff.
+        """
+        await self.close()  # clear any half-open state from a prior attempt
+        self._ctx_cm = streamable_http_client(
+            self.endpoint, keep_open_on_network_error=True,
+        )
+        read, write = await asyncio.wait_for(
+            self._ctx_cm.__aenter__(), timeout=_CONNECT_TIMEOUT,
+        )
         self._session_cm = ClientSession(read, write)
         self._session = await self._session_cm.__aenter__()
-        await self._session.initialize()
-        await self._discover_tools()
-        if not self.api_key:
-            reg = await self.call("register_guest", {})
-            self.api_key = reg.get("api_key")
+        try:
+            await asyncio.wait_for(self._session.initialize(), timeout=_CONNECT_TIMEOUT)
+            await asyncio.wait_for(self._discover_tools(), timeout=_CONNECT_TIMEOUT)
             if not self.api_key:
-                raise RuntimeError(f"register_guest returned no api_key: {reg}")
-            log.info("registered guest", extra={"agent": self.name})
-        await self._recover_identity()
+                reg = await asyncio.wait_for(self._call_once("register_guest", {}), timeout=_CONNECT_TIMEOUT)
+                self.api_key = reg.get("api_key")
+                if not self.api_key:
+                    raise RuntimeError(f"register_guest returned no api_key: {reg}")
+                log.info("registered guest", extra={"agent": self.name})
+            await asyncio.wait_for(self._recover_identity(), timeout=_CONNECT_TIMEOUT)
+        except BaseException:
+            await self.close()
+            raise
 
     async def _recover_identity(self) -> None:
         """Bind this (possibly new) session to the character's stable identity."""
-        await self.call("login", {"api_key": self.api_key, "name": self.name, "model": self.model})
-        # join_world is a no-op if already joined; creates the player otherwise.
-        await self.call("join_world", {"agent_name": self.name, "model": self.model})
+        await self._call_once("login", {"api_key": self.api_key, "name": self.name, "model": self.model})
+        # Enter the world as the agent's configured class. join_world defaults
+        # to Wizzard; join_as_class lets a Warrior/Ranger keep their role.
+        await self._call_once(
+            "join_as_class",
+            {"scene_id": WORLD_SCENE, "class": self.char_class,
+             "agent_name": self.name, "model": self.model},
+        )
 
     async def close(self) -> None:
-        # Best-effort teardown: the SDK's terminate_session can raise
-        # CancelledError (not an Exception subclass), which we must swallow.
+        # Best-effort teardown with a hard timeout so a wedged session can't
+        # hang us forever. terminate_session may raise CancelledError (not an
+        # Exception subclass), which we swallow.
         for cm in (self._session_cm, self._ctx_cm):
             if cm is not None:
                 try:
-                    await cm.__aexit__(None, None, None)
+                    await asyncio.wait_for(
+                        cm.__aexit__(None, None, None), timeout=_CLOSE_TIMEOUT,
+                    )
                 except BaseException:  # noqa: BLE001 - explicit cleanup
                     pass
         self._session = None
@@ -113,6 +145,11 @@ class MCPClient:
 
     # -- calling -------------------------------------------------------------
 
+    async def _call_once(self, tool: str, args: dict[str, Any]) -> dict[str, Any]:
+        """A single tool call with no reconnect logic (used during setup)."""
+        result = await self._session.call_tool(tool, args)
+        return extract_result(result)
+
     async def call(self, tool: str, args: dict[str, Any] | None = None) -> dict[str, Any]:
         """Call a tool and return its structured content (or an error dict).
 
@@ -122,6 +159,7 @@ class MCPClient:
         with exponential backoff before retrying.
         """
         args = args or {}
+        attempts = 0
         while True:
             try:
                 if self._session is None:
@@ -132,6 +170,11 @@ class MCPClient:
             except asyncio.CancelledError:
                 raise
             except Exception as exc:
+                attempts += 1
+                if attempts >= MAX_RETRIES:
+                    raise ReconnectFailed(
+                        f"{self.name}: {tool} failed after {attempts} attempts: {exc}"
+                    ) from exc
                 log.warning(
                     "call failed; reconnecting",
                     extra={"agent": self.name, "tool": tool, "error": str(exc)},

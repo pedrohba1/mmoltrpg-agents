@@ -38,11 +38,11 @@ class Settings:
     model_default: str = field(
         default_factory=lambda: os.getenv("MMOLTRPG_MODEL", "openai/gpt-4o-mini")
     )
-    # Database. SQLite path for development; a PostgreSQL DSN turns on the
-    # Postgres checkpointer when available (see README).
-    database_url: str = field(
-        default_factory=lambda: os.getenv("MMOLTRPG_DATABASE_URL", "data/mmoltrpg.db")
-    )
+    # Storage. Each agent gets its own SQLite file at `<data_dir>/<name>.db`,
+    # so agents never contend for the same file. A PostgreSQL DSN in
+    # `database_url` switches the LangGraph checkpointer to one shared Postgres.
+    data_dir: str = field(default_factory=lambda: os.getenv("MMOLTRPG_DATA_DIR", "data"))
+    database_url: str = field(default_factory=lambda: os.getenv("MMOLTRPG_DATABASE_URL", ""))
     agents_dir: str = field(default_factory=lambda: os.getenv("MMOLTRPG_AGENTS_DIR", "agents"))
     log_level: str = field(default_factory=lambda: os.getenv("MMOLTRPG_LOG_LEVEL", "INFO"))
     # Seconds a single cognitive cycle may run before the supervisor bounds it.
@@ -52,6 +52,10 @@ class Settings:
 
     def is_postgres(self) -> bool:
         return self.database_url.startswith("postgres")
+
+    def agent_db_path(self, name: str) -> str:
+        """Per-agent SQLite file (memory + checkpoints share one file)."""
+        return str(Path(self.data_dir) / f"{name}.db")
 
 
 class AgentConfig(BaseModel):

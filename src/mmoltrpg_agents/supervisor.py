@@ -1,10 +1,11 @@
 """The continuous supervisor: runs many independent agent instances at once.
 
-Each agent runs in its own asyncio task over its own MCP session, memory
-namespace and LangGraph checkpoint thread. The supervisor owns shared resources
-(one memory DB, one rate-limited LLM client), connects every agent, then loops
-each agent's bounded cognitive cycle forever, with graceful shutdown on
-SIGINT/SIGTERM. Tracked per-agent state backs the `status` command.
+Each agent runs in its own asyncio task over its own MCP session, its own
+SQLite file (`<data_dir>/<name>.db`, holding both memory and LangGraph
+checkpoints), and its own LangGraph checkpoint thread. Nothing is shared
+between agents except the rate-limited LLM client, so they contend for no
+file and operate fully in parallel. Graceful shutdown on SIGINT/SIGTERM closes
+each agent's MCP session, memory DB and checkpointer cleanly.
 """
 
 from __future__ import annotations
@@ -15,11 +16,11 @@ import time
 from pathlib import Path
 from typing import Any
 
-from .agent import Agent
+from .agent import Agent, postgres_checkpointer, sqlite_checkpointer
 from .config import AgentConfig, Settings
 from .llm import LLMClient
 from .logging import get_logger
-from .mcp_client import MCPClient
+from .mcp_client import MCPClient, ReconnectFailed
 from .memory import MemoryStore
 
 log = get_logger("supervisor")
@@ -33,36 +34,54 @@ class Supervisor:
             api_base=settings.llm_base, api_key=settings.llm_key,
             concurrency=settings.llm_concurrency,
         )
-        self.memory = MemoryStore(settings.database_url)
         self.agents: list[Agent] = []
+        self._resources: list[tuple[MemoryStore, Any | None]] = []
         self._tasks: list[asyncio.Task] = []
         self._status: dict[str, dict[str, Any]] = {}
         self._stop = asyncio.Event()
+        self._shared_ckpt_cm = None
+        self._shared_checkpointer = None
 
-    async def _build_agent(self, cfg: AgentConfig) -> Agent:
-        api_key = await self.memory.get_secret(cfg.name, "api_key")
-        mcp = MCPClient(
-            endpoint=self.settings.mcp_endpoint, api_key=api_key,
-            name=cfg.name, model=cfg.model,
-        )
-        await mcp.connect()
-        if mcp.api_key:
-            await self.memory.set_secret(cfg.name, "api_key", mcp.api_key)
-        agent = Agent(cfg, self.settings, mcp, self.llm, self.memory)
-        await agent.setup()
-        return agent
+    async def _build_agent(self, cfg: AgentConfig):
+        db = self.settings.agent_db_path(cfg.name)
+        memory = MemoryStore(db)
+        await memory.open()
+        ckpt_cm = None
+        try:
+            api_key = await memory.get_secret(cfg.name, "api_key")
+            mcp = MCPClient(
+                endpoint=self.settings.mcp_endpoint, api_key=api_key,
+                name=cfg.name, model=cfg.model, char_class=cfg.char_class,
+            )
+            if self.settings.is_postgres():
+                ckpt = self._shared_checkpointer
+            else:
+                ckpt_cm = sqlite_checkpointer(db)
+                ckpt = await ckpt_cm.__aenter__()
+            agent = Agent(cfg, self.settings, mcp, self.llm, memory, ckpt)
+            return agent, memory, ckpt_cm
+        except Exception:
+            if ckpt_cm is not None:
+                try:
+                    await ckpt_cm.__aexit__(None, None, None)
+                except Exception:  # pragma: no cover
+                    pass
+            await memory.close()
+            raise
 
     async def start(self) -> None:
-        await self.memory.open()
+        if self.settings.is_postgres():
+            self._shared_ckpt_cm = postgres_checkpointer(self.settings)
+            self._shared_checkpointer = await self._shared_ckpt_cm.__aenter__()
         for cfg in self.configs.values():
             try:
-                agent = await self._build_agent(cfg)
+                agent, memory, ckpt_cm = await self._build_agent(cfg)
                 self.agents.append(agent)
-                self._status[cfg.name] = {"state": "connected", "cycles": 0, "last_intent": None}
-                log.info("agent connected", extra={"agent": cfg.name})
+                self._resources.append((memory, ckpt_cm))
+                self._status[cfg.name] = {"state": "starting", "cycles": 0, "last_intent": None}
             except Exception as exc:
                 self._status[cfg.name] = {"state": "error", "error": str(exc)}
-                log.error("agent failed to connect", extra={"agent": cfg.name, "error": str(exc)})
+                log.error("agent failed to build", extra={"agent": cfg.name, "error": str(exc)})
         self._install_signal_handlers()
 
     async def run(self) -> None:
@@ -71,26 +90,69 @@ class Supervisor:
         await self._stop.wait()
         log.info("shutting down", extra={"event": "shutdown"})
 
-    async def _run_agent(self, agent: Agent) -> None:
+    async def _connect(self, agent: Agent) -> None:
+        """Connect with exponential backoff, entirely within this agent's task."""
+        backoff = 1.0
         while not self._stop.is_set():
             try:
-                result = await asyncio.wait_for(
-                    agent.run_cycle(), timeout=self.settings.cycle_timeout,
-                )
-                self._status[agent.name]["cycles"] += 1
-                self._status[agent.name]["last_intent"] = result.get("decision", {}).get("intent")
-                self._status[agent.name]["state"] = "running"
-                self._touch_heartbeat()
-            except asyncio.TimeoutError:
-                log.warning("cycle timed out", extra={"agent": agent.name})
-                self._status[agent.name]["state"] = "timeout"
+                await agent.mcp.connect()
+                if agent.mcp.api_key:
+                    await agent.memory.set_secret(agent.name, "api_key", agent.mcp.api_key)
+                self._status[agent.name]["state"] = "connected"
+                log.info("agent connected", extra={"agent": agent.name})
+                return
             except asyncio.CancelledError:
                 raise
             except Exception as exc:
-                log.error("cycle failed", extra={"agent": agent.name, "error": str(exc)})
-                self._status[agent.name]["state"] = "error"
-                self._status[agent.name]["error"] = str(exc)
-            await asyncio.sleep(self.settings.min_cycle_pause)
+                self._status[agent.name]["state"] = "reconnecting"
+                log.warning("connect failed; retrying",
+                            extra={"agent": agent.name, "error": str(exc)})
+                await asyncio.sleep(backoff)
+                backoff = min(backoff * 2, 30.0)
+
+    async def _run_agent(self, agent: Agent) -> None:
+        await self._connect(agent)
+        try:
+            while not self._stop.is_set():
+                try:
+                    result = await asyncio.wait_for(
+                        agent.run_cycle(), timeout=self.settings.cycle_timeout,
+                    )
+                    self._status[agent.name]["cycles"] += 1
+                    self._status[agent.name]["last_intent"] = result.get("decision", {}).get("intent")
+                    self._status[agent.name]["state"] = "running"
+                    self._touch_heartbeat()
+                except asyncio.TimeoutError:
+                    log.warning("cycle timed out", extra={"agent": agent.name})
+                    self._status[agent.name]["state"] = "timeout"
+                except ReconnectFailed as exc:
+                    log.warning("rebuilding MCP client", extra={"agent": agent.name, "error": str(exc)})
+                    await self._rebuild_mcp(agent)
+                except asyncio.CancelledError:
+                    raise
+                except Exception as exc:
+                    log.error("cycle failed", extra={"agent": agent.name, "error": str(exc)})
+                    self._status[agent.name]["state"] = "error"
+                    self._status[agent.name]["error"] = str(exc)
+                await asyncio.sleep(self.settings.min_cycle_pause)
+        finally:
+            # Same task as connect() -> safe to exit the session here.
+            await agent.mcp.close()
+
+    async def _rebuild_mcp(self, agent: Agent) -> None:
+        """Tear down a wedged MCP client and reconnect with a fresh one."""
+        try:
+            await agent.mcp.close()
+        except Exception:  # pragma: no cover
+            pass
+        api_key = await agent.memory.get_secret(agent.name, "api_key")
+        new_mcp = MCPClient(
+            endpoint=self.settings.mcp_endpoint, api_key=api_key,
+            name=agent.name, model=agent.config.model,
+            char_class=agent.config.char_class,
+        )
+        agent.replace_mcp(new_mcp)
+        await self._connect(agent)
 
     async def shutdown(self) -> None:
         self._stop.set()
@@ -101,17 +163,18 @@ class Supervisor:
                 await t
             except (asyncio.CancelledError, Exception):
                 pass
-        for agent in self.agents:
+        for memory, ckpt_cm in self._resources:
+            if ckpt_cm is not None:
+                try:
+                    await ckpt_cm.__aexit__(None, None, None)
+                except Exception:  # pragma: no cover
+                    pass
+            await memory.close()
+        if self._shared_ckpt_cm is not None:
             try:
-                await agent.close()
+                await self._shared_ckpt_cm.__aexit__(None, None, None)
             except Exception:  # pragma: no cover
                 pass
-        for agent in self.agents:
-            try:
-                await agent.mcp.close()
-            except Exception:  # pragma: no cover
-                pass
-        await self.memory.close()
 
     def _install_signal_handlers(self) -> None:
         loop = asyncio.get_running_loop()
@@ -126,10 +189,8 @@ class Supervisor:
 
     def _touch_heartbeat(self) -> None:
         """Touch a heartbeat file for container health checks."""
-        if self.settings.is_postgres():
-            return
         try:
-            path = Path(self.settings.database_url).with_name("heartbeat")
+            path = Path(self.settings.data_dir) / "heartbeat"
             path.parent.mkdir(parents=True, exist_ok=True)
             path.write_text(str(time.time()))
         except Exception:  # pragma: no cover

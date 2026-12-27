@@ -170,7 +170,10 @@ the database cleanly.
   be registered via `register_user`. On any connection drop the client
   reconnects with exponential backoff and re-establishes identity
   (`login` + `join_world`), resuming the same character.
-* **Checkpoints** — SQLite for development, PostgreSQL for production
+* **Storage** — each agent keeps its own SQLite file at
+  `<MMOLTRPG_DATA_DIR>/<name>.db` (memory *and* LangGraph checkpoints), so
+  agents never contend for a file and run fully in parallel. Optionally point
+  the checkpointer at one shared PostgreSQL for production scale
   (`MMOLTRPG_DATABASE_URL=postgresql://…`, plus `uv sync --group postgres`).
 
 ## Troubleshooting

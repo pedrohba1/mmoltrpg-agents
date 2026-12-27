@@ -12,7 +12,7 @@ COPY . .
 # Agents + data live in the image; mount a volume for persistent state.
 RUN uv sync --frozen || uv sync
 
-ENV MMOLTRPG_DATABASE_URL=/app/data/mmoltrpg.db \
+ENV MMOLTRPG_DATA_DIR=/app/data \
     MMOLTRPG_AGENTS_DIR=/app/agents
 
 VOLUME ["/app/data"]

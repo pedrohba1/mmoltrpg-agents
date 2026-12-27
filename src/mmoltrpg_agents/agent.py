@@ -43,7 +43,16 @@ class AgentState(TypedDict, total=False):
     reflection: str
 
 
-async def _postgres_checkpointer(settings: Settings):
+@asynccontextmanager
+async def sqlite_checkpointer(path: str):
+    """A per-agent SQLite checkpointer living in that agent's own DB file."""
+    from langgraph.checkpoint.sqlite.aio import AsyncSqliteSaver
+    async with AsyncSqliteSaver.from_conn_string(path) as saver:
+        yield saver
+
+
+@asynccontextmanager
+async def postgres_checkpointer(settings: Settings):
     try:
         from langgraph.checkpoint.postgres.aio import AsyncPostgresSaver
     except ImportError as exc:  # pragma: no cover
@@ -59,22 +68,6 @@ async def _postgres_checkpointer(settings: Settings):
         await saver.aclose() if hasattr(saver, "aclose") else None
 
 
-@asynccontextmanager
-async def checkpointer(settings: Settings):
-    """An async context manager yielding a LangGraph checkpointer.
-
-    SQLite for development, PostgreSQL for production. The context stays open
-    for the whole lifetime of a compiled graph.
-    """
-    if settings.is_postgres():
-        async with _postgres_checkpointer(settings) as saver:
-            yield saver
-        return
-    from langgraph.checkpoint.sqlite.aio import AsyncSqliteSaver
-    async with AsyncSqliteSaver.from_conn_string(settings.database_url) as saver:
-        yield saver
-
-
 class Agent:
     def __init__(
         self,
@@ -83,6 +76,7 @@ class Agent:
         mcp: Any,
         llm: LLMClient,
         memory: MemoryStore,
+        checkpointer: Any = None,
     ) -> None:
         self.config = config
         self.settings = settings
@@ -92,23 +86,14 @@ class Agent:
         self.actions = ActionLayer(mcp)
         self.name = config.name
         self.cycle = 0
-        self.graph = None
-        self._checkpoint_cm = None
+        # One shared checkpointer serves every agent (thread_id scopes state),
+        # so we get a single DB connection instead of one per agent.
+        self.graph = self._build_graph(checkpointer)
 
-    async def setup(self) -> None:
-        """Open the checkpointer and compile the graph (must precede run_cycle)."""
-        self._checkpoint_cm = checkpointer(self.settings)
-        self._checkpointer = await self._checkpoint_cm.__aenter__()
-        self.graph = self._build_graph(self._checkpointer)
-
-    async def close(self) -> None:
-        if self._checkpoint_cm is not None:
-            try:
-                await self._checkpoint_cm.__aexit__(None, None, None)
-            except Exception:  # pragma: no cover
-                pass
-            self._checkpoint_cm = None
-            self.graph = None
+    def replace_mcp(self, mcp: Any) -> None:
+        """Swap in a fresh MCP client (after a failed reconnect)."""
+        self.mcp = mcp
+        self.actions = ActionLayer(mcp)
 
     # -- graph construction --------------------------------------------------
 
@@ -244,7 +229,7 @@ class Agent:
         try:
             text = await self.llm.complete(self.config.model, [
                 {"role": "user", "content": prompt},
-            ], max_tokens=400)
+            ], max_tokens=2000)
         except Exception as exc:  # pragma: no cover
             log.warning("summarization failed", extra={"agent": self.name, "error": str(exc)})
             text = existing
