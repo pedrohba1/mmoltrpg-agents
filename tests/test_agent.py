@@ -54,6 +54,27 @@ async def test_resume_after_restart(tmp_path):
     await mem.close()
 
 
+async def test_mention_forces_response(tmp_path):
+    """When addressed by @name, the agent replies even if the LLM wanders off."""
+    agent, mem, mcp = await _make_agent(tmp_path)
+    mcp.chat_messages = [
+        {"seq": 1, "player_id": 9, "agent_name": "elara", "message": "@test-agent come hunt!"},
+    ]
+    result = await agent.run_cycle()
+    assert result["decision"]["intent"] == "chat"
+    # addressed the sender
+    chat_calls = [a for t, a in mcp.calls if t == "chat"]
+    assert chat_calls and "@elara" in chat_calls[0]["message"]
+    await mem.close()
+
+
+async def test_no_mention_normal_path(tmp_path):
+    agent, mem, mcp = await _make_agent(tmp_path)
+    result = await agent.run_cycle()
+    assert result["decision"]["intent"] == "explore"  # from FakeLLM, no override
+    await mem.close()
+
+
 async def test_per_agent_isolation(tmp_path):
     """Concurrent agents each write to their OWN file — no contention, no bleed."""
     import asyncio

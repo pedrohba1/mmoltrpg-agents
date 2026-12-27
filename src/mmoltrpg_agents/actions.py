@@ -67,13 +67,59 @@ def chebyshev(ax: int, ay: int, bx: int, by: int) -> int:
     return max(abs(ax - bx), abs(ay - by))
 
 
-def build_observation(status: dict[str, Any], chat: list[Any]) -> dict[str, Any]:
+def parse_chat(chat: Any) -> list[dict[str, str]]:
+    """Normalize a `read_chat` result into a list of {agent_name, message}.
+
+    The server returns `{"messages": [{seq, player_id, agent_name, message, ...}]}`;
+    older/other shapes (a bare list of strings) are tolerated.
+    """
+    if isinstance(chat, dict):
+        chat = chat.get("messages", [])
+    out: list[dict[str, str]] = []
+    for m in chat or []:
+        if isinstance(m, str):
+            out.append({"agent_name": "", "message": sanitize_text(m, 200)})
+        elif isinstance(m, dict):
+            out.append({
+                "agent_name": sanitize_text(m.get("agent_name"), 60),
+                "message": sanitize_text(m.get("message"), 200),
+            })
+    return out
+
+
+def mentions_me(message: Any, my_name: str) -> bool:
+    """True if `message` addresses `my_name` via `@name` (case-sensitive)."""
+    if not my_name:
+        return False
+    for chunk in str(message).split("@")[1:]:
+        name = ""
+        for c in chunk:
+            if c.isalnum() or c in "_-":
+                name += c
+            else:
+                break
+        if name == my_name:
+            return True
+    return False
+
+
+def build_observation(status: dict[str, Any], chat: Any, my_name: str = "") -> dict[str, Any]:
     """Compact, sanitized snapshot of the world as the agent perceives it."""
     my_id = status.get("my_player_id")
     x, y = status.get("x"), status.get("y")
     creatures = [e for e in sanitize_entities(status.get("entities")) if e["category"] == "Creature"]
     chair = next((e for e in sanitize_entities(status.get("entities")) if e["category"] in ("Saloon Chair", "Chair")), None)
     keg = next((e for e in sanitize_entities(status.get("entities")) if e["category"] == "Saloon Beer Keg"), None)
+    msgs = parse_chat(chat)
+    recent_chat = [
+        (f"{m['agent_name']}: {m['message']}" if m["agent_name"] else m["message"])
+        for m in msgs
+    ][-10:]
+    # The most recent message that addressed us directly (or None).
+    mention = next(
+        (m for m in reversed(msgs) if m["message"] and mentions_me(m["message"], my_name)),
+        None,
+    )
     return {
         "my_player_id": my_id,
         "class": sanitize_text(status.get("class"), 40),
@@ -94,7 +140,8 @@ def build_observation(status: dict[str, Any], chat: list[Any]) -> dict[str, Any]
         "aggro": sanitize_entities(status.get("aggro"))[:8],
         "chair": chair,
         "keg": keg,
-        "recent_chat": [sanitize_text(m, 200) for m in (chat or [])][-10:],
+        "recent_chat": recent_chat,
+        "mention": mention,
     }
 
 
@@ -130,7 +177,7 @@ class ActionLayer:
     async def observe(self) -> dict[str, Any]:
         status = await self.mcp.call("status", {})
         chat = await self.mcp.call("read_chat", {"limit": 50}) if "read_chat" in self.mcp._tools else []
-        return build_observation(status, chat)
+        return build_observation(status, chat, self.mcp.name)
 
     async def execute(self, decision: dict[str, Any]) -> list[dict[str, Any]]:
         """Run the tool calls for one decision; returns their results."""
@@ -154,6 +201,9 @@ class ActionLayer:
             results.extend(await self._drink())
         elif intent in ("chat", "socialize"):
             text = sanitize_text(message) or "Hello, the world!"
+            # Address the named target with @name unless already mentioned.
+            if isinstance(target, str) and target and not mentions_me(text, target):
+                text = f"@{target} {text}"
             results.append(await self.mcp.call("chat", {"message": text}))
         elif intent in ("explore", "pursue_goal"):
             results.append(await self._explore())

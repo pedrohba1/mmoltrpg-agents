@@ -87,7 +87,10 @@ class AgentConfig(BaseModel):
             f"Long-term goals:\n{goals}\n"
             f"Behavioral preferences: {prefs}\n\n"
             "You act for yourself, pursue your own goals, and remember people "
-            "you meet. You may befriend, ignore, or antagonise other players."
+            "you meet. You may befriend, ignore, or antagonise other players.\n"
+            "To address another agent directly in chat, begin your message with "
+            "@their_name (e.g. '@elara come hunt with me'). When someone writes "
+            "@<your name>, reply to them."
         )
 
 

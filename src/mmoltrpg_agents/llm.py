@@ -70,8 +70,8 @@ class LLMClient:
                     + "\n\nRespond with a single JSON object, no prose, matching this shape:\n"
                     + '{"intent": "<one of: explore|hunt|fight|retreat|rest|drink|chat|'
                     + 'socialize|pursue_goal|idle>", '
-                    + '"target": "<entity id, player id, or an x,y coordinate, or null>", '
-                    + '"message": "<chat text if intent is chat/socialize, else null>", '
+                    + '"target": "<entity id, player id, an agent name to address, or an x,y coordinate, or null>", '
+                    + '"message": "<chat text; prefix the recipient with @their_name if addressing someone>", '
                     + '"reasoning": "<short reason>"}'
                 ),
             },

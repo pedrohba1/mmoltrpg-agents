@@ -133,13 +133,32 @@ class Agent:
         if decision is not None:
             return {"decision": decision, "used_llm": False}
 
+        mention = obs.get("mention")
         user = self._build_prompt(
             obs, state.get("memories", []), state.get("relationships", {}),
             state.get("summary", ""),
         )
+        if mention:
+            sender = mention.get("agent_name") or "someone"
+            user += (
+                f"\n\nIMPORTANT: you were just addressed directly by @{sender}, who wrote: "
+                f"'{sanitize_text(mention.get('message'), 200)}'. "
+                "Reply to them in chat (intent 'chat' or 'socialize'), addressing them with @their_name."
+            )
         decision = await self.llm.decide(
             self.config.model, self.config.system_prompt(), user,
         )
+
+        # Guarantee a response when addressed directly: if the model wandered
+        # off to another intent, fall back to an acknowledgment aimed at them.
+        if mention and decision.get("intent") not in ("chat", "socialize"):
+            sender = mention.get("agent_name")
+            decision = {
+                "intent": "chat",
+                "target": sender,
+                "message": "Hello!",
+                "reasoning": "respond to a direct mention",
+            }
         return {"decision": decision, "used_llm": True}
 
     async def _execute(self, state: AgentState) -> dict[str, Any]:
@@ -171,8 +190,9 @@ class Agent:
         in_combat = bool(obs.get("combat_target_entity") or obs.get("aggro") or obs.get("is_dead"))
         if not in_combat:
             # Event-driven wait: block on the server until something changes.
+            # `chat_mention` wakes us specifically when someone addresses us.
             await self.mcp.wait_for_event(
-                ["chat_message", "player_damaged", "target_dead"], timeout_ms=5000
+                ["chat_mention", "chat_message", "player_damaged", "target_dead"], timeout_ms=5000
             )
         else:
             import asyncio

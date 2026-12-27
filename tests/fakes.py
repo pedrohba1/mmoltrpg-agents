@@ -45,6 +45,7 @@ class FakeMCP:
                        "attack", "attack_player", "talk", "take", "gather", "inspect",
                        "inventory", "list_skills", "open_door", "close_door", "stand_up",
                        "interact", "terrain"}
+        self.chat_messages: list[dict[str, Any]] = []
 
     async def connect(self) -> None:
         pass
@@ -58,7 +59,7 @@ class FakeMCP:
         if tool == "status":
             return self.status
         if tool == "read_chat":
-            return []
+            return {"messages": self.chat_messages}
         if tool == "look":
             return {"entities": self.status["entities"], "players": self.status["players"]}
         return {"ok": True, "status": "executed", "message": "ok"}
